@@ -39,7 +39,8 @@ export function initContext(flags: GlobalFlags): RunContext {
     endpoints: overrideEndpoints(brand().env[env]),
     workspace: flags.workspace ?? envVar("WORKSPACE"),
     agent: flags.agent ?? p?.agent,
-    mode: flags.mode ?? cfg.mode ?? "propose",
+    // A read-only login cannot be widened from here: the server would refuse the writes anyway.
+    mode: p?.readOnly ? "read" : (flags.mode ?? cfg.mode ?? "propose"),
     debug: flags.debug === true || envVar("DEBUG") === "1",
     verbose: flags.verbose === true,
     interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,

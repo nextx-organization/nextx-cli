@@ -172,3 +172,14 @@ test("workspace chưa có gói AI đi cửa hướng dẫn, có gói đi đườ
   assert.equal(modeForPlan(undefined), "guidance");
   assert.equal(modeForPlan("ai-lam"), undefined);
 });
+
+// `login --read-only` asks the server for a read-only session; the MCP connection then asks for read scopes only.
+test("login --read-only asks for read_only; MCP asks for :read scopes only", async () => {
+  const { loginScope } = await import("../src/auth/login.js");
+  const { wantedScopes } = await import("../src/auth/mcp-oauth.js");
+  assert.equal(loginScope(true), "openid profile email read_only");
+  assert.equal(loginScope(false), "openid profile email");
+  const offered = ["crm:read", "crm:write", "crm:config", "crm:export", "comm:read"];
+  assert.equal(wantedScopes(offered, true), "crm:read comm:read");
+  assert.equal(wantedScopes(offered, false).split(" ").includes("crm:write"), true);
+});

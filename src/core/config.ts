@@ -16,6 +16,11 @@ export interface Profile {
   userEmail?: string;
   userName?: string;
   agent?: string;
+  /**
+   * Logged in with `login --read-only`: the server session carries the `ro` claim and the gateway refuses every write.
+   * The CLI also pins its own mode to "read" and asks MCP for read scopes only.
+   */
+  readOnly?: boolean;
   /** Last conversation, for `-c`. */
   lastConversation?: string;
 }

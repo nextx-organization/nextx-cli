@@ -5,7 +5,7 @@ import { CliError, Exit } from "../core/errors.js";
 import { tr } from "../core/i18n.js";
 import { c, emit, info, ok, table, warn } from "../core/output.js";
 import { get, del } from "../core/http.js";
-import { getProfile, loadConfig, removeProfile } from "../core/config.js";
+import { getProfile, loadConfig, removeProfile, updateProfile } from "../core/config.js";
 import { deleteSession, readSession, storageKind } from "../auth/credentials.js";
 import { authSource, currentAuth, logoutServer, decodeJwt } from "../auth/session.js";
 import { loginQr, loginWeb, type LoginResult } from "../auth/login.js";
@@ -47,8 +47,13 @@ export function registerAuth(program: Command): void {
     .option("--device", tr("nhập mã trên máy khác (RFC 8628)", "enter a code on another device (RFC 8628)"))
     .option("--ci", tr("trong GitHub Actions/GitLab CI: đổi token OIDC lấy token ngắn hạn", "in GitHub Actions/GitLab CI: exchange the OIDC token for a short-lived token"))
     .option("--no-browser", tr("không tự mở trình duyệt, chỉ in link", "do not open the browser, print the link only"))
-    .action(async (o: { web?: boolean; qr?: boolean; device?: boolean; ci?: boolean; browser?: boolean }) => {
+    .option("--read-only", tr("session CHỈ ĐỌC: máy chủ chặn mọi lệnh thêm/sửa/xoá (nên dùng khi cho trợ lý AI đăng nhập)", "READ-ONLY session: the server refuses every add/edit/delete (recommended when an AI assistant logs in)"))
+    .action(async (o: { web?: boolean; qr?: boolean; device?: boolean; ci?: boolean; browser?: boolean; readOnly?: boolean }) => {
       const ws = context().workspace;
+      if (o.readOnly && (o.qr || o.ci))
+        throw new CliError(
+          tr("--read-only chỉ dùng với đăng nhập trình duyệt hoặc mã thiết bị.", "--read-only works with browser or device-code login only."),
+          Exit.usage, `${b.bin} login --device --read-only`);
       let r: LoginResult;
       if ((o.ci && b.notYet?.includes("ci")) || (o.device && b.notYet?.includes("device"))) {
         const { notYetError } = await import("../core/errors.js");
@@ -57,12 +62,15 @@ export function registerAuth(program: Command): void {
           o.ci ? tr(`dùng API key: ${b.envPrefix}_API_KEY`, `use an API key: ${b.envPrefix}_API_KEY`) : tr(`dùng ${b.bin} login --qr (quét bằng app ${b.mobileApp}) hoặc --no-browser`, `use ${b.bin} login --qr (scan with the ${b.mobileApp} app) or --no-browser`));
       }
       if (o.ci) r = await loginCi({ workspace: ws });
-      else if (o.device) r = await loginDevice({ workspace: ws });
+      else if (o.device || (o.readOnly && !o.web && !browserAvailable())) r = await loginDevice({ workspace: ws, readOnly: o.readOnly });
       else if (o.qr || (!o.web && !browserAvailable())) r = await loginQr({ workspace: ws });
-      else r = await loginWeb({ workspace: ws, noBrowser: o.browser === false });
+      else r = await loginWeb({ workspace: ws, noBrowser: o.browser === false, readOnly: o.readOnly });
+      // QR login does not carry the flag; make sure an earlier read-only login on this profile does not linger.
+      if (!o.readOnly) updateProfile(context().profile, { readOnly: false });
       const u = await usage();
-      emit({ user: { name: r.userName, email: r.userEmail }, workspace: r.workspaceName, env: context().env, via: r.session.via, ai: u ?? null }, () => {
+      emit({ user: { name: r.userName, email: r.userEmail }, workspace: r.workspaceName, env: context().env, via: r.session.via, readOnly: o.readOnly === true, ai: u ?? null }, () => {
         printLogin(r);
+        if (o.readOnly) info(`  ${tr("Quyền", "Access")}      ${c.bold(tr("chỉ đọc", "read-only"))} ${c.dim(tr("— máy chủ chặn mọi lệnh ghi", "— the server refuses every write"))}`);
         if (u) info(`  ${tr("Gói AI", "AI plan")}     ${c.bold(u.planName ?? "-")}${u.limit ? ` · ${tr("đã dùng", "used")} ${u.used}/${u.limit}` : ""}`);
       });
     });
@@ -124,6 +132,7 @@ export function registerAuth(program: Command): void {
         groups: me.groups,
         ai: u ?? null,
         session: s ? { via: s.via, accessExpiresAt: new Date(s.expiresAt).toISOString(), storage: storageKind() } : null,
+        readOnly: p?.readOnly === true,
         tokenExp: claims.exp ? new Date(claims.exp * 1000).toISOString() : null,
       };
       emit(data, () => {
@@ -132,6 +141,7 @@ export function registerAuth(program: Command): void {
         info(`  ${tr("Môi trường", "Environment")}  ${context().env === "prod" ? c.red("prod") : c.yellow("sandbox")} · ${context().endpoints.api}`);
         if (u) info(`  ${tr("Gói AI", "AI plan")}      ${u.planName ?? "-"}${u.limit ? ` · ${tr("đã dùng", "used")} ${u.used}/${u.limit}, ${tr("mở lại", "resets")} ${u.resetsAt?.slice(0, 10)}` : ""}`);
         info(`  ${tr("Danh tính", "Identity")}    ${src === "token" ? `${b.envPrefix}_TOKEN` : `${tr("session", "session")} (${s?.via}) · ${storageKind() === "keychain" ? "Keychain" : tr("tệp", "file")}`}`);
+        if (p?.readOnly) info(`  ${tr("Quyền", "Access")}       ${c.bold(tr("chỉ đọc", "read-only"))} ${c.dim(tr("(login --read-only)", "(login --read-only)"))}`);
         info(`  ${tr("Hồ sơ", "Profile")}       ${context().profile}${p?.agent ? ` · agent ${p.agent}` : ""} · CLI ${VERSION}`);
       });
     });

@@ -9,7 +9,7 @@ import { c, info } from "../core/output.js";
 import { errorFor, networkError, userAgent } from "../core/http.js";
 import { sessionFrom, switchWorkspace, listWorkspaces, findWorkspace } from "./session.js";
 import { writeSession } from "./credentials.js";
-import { fetchMe, type LoginResult } from "./login.js";
+import { fetchMe, loginScope, type LoginResult } from "./login.js";
 import { updateProfile } from "../core/config.js";
 
 interface DeviceStart {
@@ -34,9 +34,9 @@ async function form(url: string, body: Record<string, string>) {
   }
 }
 
-export async function loginDevice(opts: { workspace?: string }): Promise<LoginResult> {
+export async function loginDevice(opts: { workspace?: string; readOnly?: boolean }): Promise<LoginResult> {
   const ep = context().endpoints;
-  const start = await form(`${ep.auth}/device_authorization`, { client_id: brand().clientId, scope: "openid profile email" });
+  const start = await form(`${ep.auth}/device_authorization`, { client_id: brand().clientId, scope: loginScope(opts.readOnly) });
   if (start.res.status === 404)
     throw new CliError(tr("Máy chủ chưa hỗ trợ đăng nhập bằng mã thiết bị.", "The server does not support device login yet."), Exit.general, `${brand().bin} login --qr`);
   if (!start.res.ok) throw errorFor(start.res.status, start.json, start.res);
@@ -61,10 +61,10 @@ export async function loginDevice(opts: { workspace?: string }): Promise<LoginRe
       const session = sessionFrom(r.json, "device");
       writeSession(context().profile, session);
       const me = await fetchMe(session.accessToken);
-      updateProfile(context().profile, { env: context().env, workspaceId: me.workspace?.id, workspaceCode: me.workspace?.code, workspaceName: me.workspace?.name, userEmail: me.email, userName: me.fullName });
+      updateProfile(context().profile, { env: context().env, workspaceId: me.workspace?.id, workspaceCode: me.workspace?.code, workspaceName: me.workspace?.name, userEmail: me.email, userName: me.fullName, readOnly: opts.readOnly === true });
       if (opts.workspace) {
         const target = findWorkspace(await listWorkspaces(), opts.workspace);
-        if (target && target.id !== me.workspace?.id) await switchWorkspace(target);
+        if (target && target.id !== me.workspace?.id && !opts.readOnly) await switchWorkspace(target);
       }
       return { session, userName: me.fullName, userEmail: me.email, workspaceName: me.workspace?.name };
     }

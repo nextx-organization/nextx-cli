@@ -4,6 +4,7 @@
 import { fetch } from "undici";
 import { brand, visibleModule } from "../core/brand.js";
 import { context } from "../core/context.js";
+import { getProfile } from "../core/config.js";
 import { CliError, Exit } from "../core/errors.js";
 import { tr } from "../core/i18n.js";
 import { c, info } from "../core/output.js";
@@ -77,9 +78,12 @@ async function discover(): Promise<{ resource: ResourceMeta; as: AsMeta; asUrl: 
  */
 export const cliClientId = () => `${context().endpoints.docs}/cli/oauth-client.json`;
 
-/** Scopes to ask for: everything the server offers, limited to the brand's modules. */
-function wantedScopes(offered: string[]): string {
-  return offered.filter((s) => visibleModule(s)).join(" ");
+/**
+ * Scopes to ask for: everything the server offers, limited to the brand's modules. A profile logged in with
+ * `login --read-only` asks for `:read` scopes only, so the AI connection cannot write either.
+ */
+export function wantedScopes(offered: string[], readOnly = getProfile(context().profile)?.readOnly === true): string {
+  return offered.filter((s) => visibleModule(s) && (!readOnly || s.endsWith(":read"))).join(" ");
 }
 
 export async function authorizeMcp(opts: { openBrowser?: boolean; manual?: boolean } = {}): Promise<McpGrant> {

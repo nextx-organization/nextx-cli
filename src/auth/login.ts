@@ -25,7 +25,12 @@ export interface LoginResult {
 
 // ── Web ──────────────────────────────────────────────────────────────────────────────────────────────
 
-export async function loginWeb(opts: { workspace?: string; noBrowser?: boolean; manual?: boolean }): Promise<LoginResult> {
+/** OIDC scope for a first-party login; `read_only` makes the server issue a read-only session (claim `ro`). */
+export function loginScope(readOnly?: boolean): string {
+  return readOnly ? "openid profile email read_only" : "openid profile email";
+}
+
+export async function loginWeb(opts: { workspace?: string; noBrowser?: boolean; manual?: boolean; readOnly?: boolean }): Promise<LoginResult> {
   const ep = context().endpoints;
   const p = pkce();
   const waiter = await waitForCode(p.state);
@@ -34,7 +39,7 @@ export async function loginWeb(opts: { workspace?: string; noBrowser?: boolean; 
     response_type: "code",
     client_id: brand().clientId,
     redirect_uri: waiter.redirectUri,
-    scope: "openid profile email",
+    scope: loginScope(opts.readOnly),
     state: p.state,
     nonce: p.nonce,
     code_challenge: p.challenge,
@@ -82,9 +87,10 @@ export async function loginWeb(opts: { workspace?: string; noBrowser?: boolean; 
     workspaceName: me.workspace?.name,
     userEmail: me.email,
     userName: me.fullName,
+    readOnly: opts.readOnly === true,
   });
-  // A --workspace flag wins over the one chosen in the browser.
-  if (opts.workspace && me.workspace?.code !== opts.workspace && me.workspace?.id !== opts.workspace) {
+  // A --workspace flag wins over the one chosen in the browser. A read-only session cannot switch (the server refuses it).
+  if (opts.workspace && me.workspace?.code !== opts.workspace && me.workspace?.id !== opts.workspace && !opts.readOnly) {
     const { listWorkspaces, switchWorkspace } = await import("./session.js");
     const target = findWorkspace(await listWorkspaces(), opts.workspace);
     if (target) await switchWorkspace(target);

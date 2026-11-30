@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.12
+
+- New `login --read-only`: the server issues a read-only session and refuses every add, edit or delete. Recommended when an AI assistant logs in. The MCP connection of that profile asks for read scopes only, and `status` shows the access.
+- `login --read-only` on a machine without a browser uses the device code instead of the QR code.
+
 ## 0.3.11
 
 - Release builds for macOS moved to a newer build image.
