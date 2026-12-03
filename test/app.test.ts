@@ -31,15 +31,16 @@ test("client_id: flag > env var > .nextx-app file", skip, async () => {
   const { resolveClient } = await import("../src/commands/app.js");
   const dir = mkdtempSync(join(tmpdir(), "nx-app-"));
   writeFileSync(join(dir, ".nextx-app"), "nxa_from_link\n");
-  const saved = process.env.NEXTX_APP_CLIENT_ID;
+  const key = `${brand().envPrefix}_APP_CLIENT_ID`;
+  const saved = process.env[key];
   try {
-    delete process.env.NEXTX_APP_CLIENT_ID;
+    delete process.env[key];
     assert.equal(resolveClient(undefined, dir), "nxa_from_link");
-    process.env.NEXTX_APP_CLIENT_ID = "nxa_env";
+    process.env[key] = "nxa_env";
     assert.equal(resolveClient(undefined, dir), "nxa_env");
     assert.equal(resolveClient("nxa_flag", dir), "nxa_flag");
   } finally {
-    if (saved === undefined) delete process.env.NEXTX_APP_CLIENT_ID; else process.env.NEXTX_APP_CLIENT_ID = saved;
+    if (saved === undefined) delete process.env[key]; else process.env[key] = saved;
   }
 });
 

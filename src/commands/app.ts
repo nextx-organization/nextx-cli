@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { brand } from "../core/brand.js";
@@ -8,11 +9,11 @@ import { c, emit, info, json, ok, table, warn } from "../core/output.js";
 import { get, request } from "../core/http.js";
 
 // `<bin> app` — build apps that plug into the product: manifest `nextx.app.json`, immutable versions.
-// The app's code runs on the developer's own server; NextX only stores the manifest and calls the app.
+// The app's code runs on the developer's own server; the platform only stores the manifest and calls the app.
 
 export const MANIFEST = "nextx.app.json";
 const LINK = ".nextx-app";
-/** Schema is served by the brand's own developer portal (Gym Master never links to the NextX portal). */
+/** Schema is served by each brand's own developer portal (never another brand's portal). */
 const schemaUrl = () => `${brand().env.prod.docs}/schema/app/v1.json`;
 
 interface ManifestError { code: string; path: string; message: string }
@@ -106,7 +107,7 @@ createServer(async (req, res) => {
 `;
 
 export function registerApp(program: Command): void {
-  if (brand().platform !== "nextx") return; // the apps platform lives on the shared NextX backend (NextX + Gym Master brands)
+  if (brand().platform !== "nextx") return; // the apps platform lives on the shared backend of the default platform
 
   const app = program.command("app").alias("apps")
     .description(tr(`viết app cắm vào ${brand().name}: bản khai, kiểm, deploy phiên bản`, `build apps that plug into ${brand().name}: manifest, validate, deploy versions`));
@@ -192,6 +193,43 @@ export function registerApp(program: Command): void {
           if (r.webhook.needsVerification) info(c.dim(tr("  URL webhook cần xác minh trên developers portal.", "  Verify the webhook URL on the developers portal.")));
         }
       });
+    });
+
+  app.command("dev")
+    .description(tr("chạy app ở máy: mở đường hầm + dev session trong công ty thử", "run the app locally: tunnel + dev session in your test company"))
+    .option("--client <client_id>")
+    .option("--port <n>", tr("cổng app đang chạy ở máy", "local port your app listens on"), "3000")
+    .option("--url <https_url>", tr("URL công khai có sẵn (bỏ qua đường hầm)", "existing public https URL (skips the tunnel)"))
+    .action(async (o: { client?: string; port: string; url?: string }) => {
+      const clientId = resolveClient(o.client);
+      const port = Number.parseInt(o.port, 10);
+      if (!o.url && !(port > 0 && port < 65536)) throw new CliError(tr("--port không hợp lệ.", "Invalid --port."), Exit.usage);
+      let tunnel: ChildProcess | undefined;
+      const url = o.url ? o.url.replace(/\/+$/, "") : await openTunnel(port, (p) => { tunnel = p; });
+      const path = `/apps/developer/apps/${encodeURIComponent(clientId)}/dev-session`;
+      const open = () => request<{ expiresAt: string }>("PUT", path, { body: { baseUrl: url }, verbatim: true }).then((x) => x.data);
+      try {
+        await open();
+      } catch (e) {
+        tunnel?.kill();
+        throw e;
+      }
+      ok(tr(`Dev session đang mở: ${url}`, `Dev session is live: ${url}`));
+      info(tr(`  Thẻ, nút và hành động của app trong CÔNG TY THỬ đang đăng nhập gọi tới URL này (giữ nguyên đường dẫn trong ${MANIFEST}).`,
+        `  Cards, buttons and actions of the app in the TEST company you are signed in to now call this URL (paths from ${MANIFEST} are kept).`));
+      info(c.dim(tr("  Ctrl+C để đóng session. Công ty thật không bị ảnh hưởng.", "  Ctrl+C to close the session. Real companies are never affected.")));
+      // The server expires a session after 15 minutes without a heartbeat.
+      const beat = setInterval(() => { open().catch((e) => warn((e as Error).message)); }, 5 * 60 * 1000);
+      const stop = async () => {
+        clearInterval(beat);
+        await request("DELETE", path).catch(() => undefined);
+        tunnel?.kill();
+        info(tr("Đã đóng dev session.", "Dev session closed."));
+        process.exit(0);
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+      await new Promise(() => undefined);
     });
 
   app.command("versions")
@@ -321,3 +359,26 @@ export function formatLogs(logs: CallLog[], header = true): string {
     ? table([tr("Lúc", "At"), tr("Kết quả", "Outcome"), tr("Thời gian", "Time"), tr("Chỗ cắm", "Surface"), tr("Bản", "Version"), tr("Chi tiết", "Detail")], rows)
     : rows.map((r) => r.join("  ")).join("\n");
 }
+
+/** Starts a Cloudflare quick tunnel (no account needed) and resolves its public https URL. */
+function openTunnel(port: number, onChild: (p: ChildProcess) => void): Promise<string> {
+  return new Promise((resolveUrl, reject) => {
+    const child = spawn("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://localhost:${port}`], { stdio: ["ignore", "pipe", "pipe"] });
+    onChild(child);
+    const timer = setTimeout(() => { child.kill(); reject(new CliError(tr("Đường hầm không lên sau 30 giây.", "The tunnel did not come up within 30 seconds."), Exit.network)); }, 30_000);
+    const scan = (buf: Buffer) => {
+      const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(buf.toString());
+      if (m) { clearTimeout(timer); resolveUrl(m[0]); }
+    };
+    child.stdout?.on("data", scan);
+    child.stderr?.on("data", scan);
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(e.code === "ENOENT"
+        ? new CliError(tr("Chưa cài cloudflared (dùng để mở đường hầm).", "cloudflared is not installed (used for the tunnel)."), Exit.usage,
+          "macOS: brew install cloudflared · Windows: winget install Cloudflare.cloudflared · " + tr("hoặc dùng --url <https_url>", "or pass --url <https_url>"))
+        : e);
+    });
+  });
+}
+
