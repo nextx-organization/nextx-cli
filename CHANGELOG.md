@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- New `app` commands to build apps that plug into the product: `app init` writes a starter `nextx.app.json` and a small server that verifies the context ticket; `app link`, `app validate`, `app deploy` (immutable versions, `--dry-run`), `app versions` and `app show`. Manifest errors are listed with their JSON path. A webhook signing secret is shown once on the first deploy that declares webhooks.
+- New `app logs`: every call the product made to your app (cards, buttons) across installs — outcome, time, surface, error detail. `--errors` shows failed calls only, `--outcome` filters one outcome, `-f` keeps following.
+- New `app check`: the automated checklist that must pass before an app is published to the marketplace — manifest deployed, support email, HTTPS privacy policy, public HTTPS iframe origins, data erasure handled, card P95 under 1.5 s and card error rate under 2% over 7 days. Exits with code 1 while something is red, so it can run in your CI.
+- New `app preview <extension_id> [--record <id>]`: calls one card of the latest version from your own workspace, without cache, and prints the blocks, time and size.
+
 ## 0.3.12
 
 - New `login --read-only`: the server issues a read-only session and refuses every add, edit or delete. Recommended when an AI assistant logs in. The MCP connection of that profile asks for read scopes only, and `status` shows the access.

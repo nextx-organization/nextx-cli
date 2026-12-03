@@ -13,6 +13,7 @@ import { registerTools } from "./commands/tools.js";
 import { registerApi } from "./commands/api.js";
 import { registerKeys } from "./commands/keys.js";
 import { registerWebhooks } from "./commands/webhooks.js";
+import { registerApp } from "./commands/app.js";
 import { registerDocs } from "./commands/docs.js";
 import { registerMcp } from "./commands/mcp.js";
 import { registerUtil } from "./commands/util.js";
@@ -80,6 +81,7 @@ export function buildProgram(): Command {
   registerApi(program);
   registerKeys(program);
   registerWebhooks(program);
+  registerApp(program);
   registerDocs(program);
   registerMcp(program);
   registerCi(program);
