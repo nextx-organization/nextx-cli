@@ -94,3 +94,24 @@ test("app check: marks red and amber items", async () => {
   assert.match(out, /✗/);
   assert.match(out, /!/);
 });
+
+test("readManifest embeds functions[].file as source; inline source and missing files", async () => {
+  const { readManifest } = await import("../src/commands/app.js");
+  const dir = mkdtempSync(join(tmpdir(), "nx-fn-"));
+  writeFileSync(join(dir, "assign.js"), "export default function (i) { return { agentId: i.candidates[0].agentId } }");
+  const f = join(dir, "nextx.app.json");
+  writeFileSync(f, JSON.stringify({
+    app: "x", version: "1.0.0",
+    functions: [
+      { key: "assign", target: "crm.lead.assign", file: "assign.js" },
+      { key: "score", target: "crm.lead.score", source: "function run(){ return { score: 1 } }" },
+    ],
+  }));
+  const { manifest } = readManifest(f);
+  const fns = manifest["functions"] as Array<Record<string, string>>;
+  assert.match(fns[0].source, /export default function/);
+  assert.equal(fns[1].source, "function run(){ return { score: 1 } }");
+
+  writeFileSync(f, JSON.stringify({ app: "x", version: "1.0.0", functions: [{ key: "a", target: "crm.lead.score", file: "missing.js" }] }));
+  assert.throws(() => readManifest(f), /missing\.js/);
+});

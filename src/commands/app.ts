@@ -17,6 +17,7 @@ const LINK = ".nextx-app";
 const schemaUrl = () => `${brand().env.prod.docs}/schema/app/v1.json`;
 
 interface ManifestError { code: string; path: string; message: string }
+interface FunctionTest { ok: boolean; output?: unknown; error?: string | null; errorDetail?: string | null; durationMs: number }
 interface CheckResult { valid: boolean; errors: ManifestError[]; appKey?: string | null; version?: string | null }
 interface WebhookSync { subscriptionId: string; url: string; events: string[]; created: boolean; needsVerification: boolean; signingSecret?: string | null }
 interface DeployResult { appKey: string; version: string; versionId: string; scopesChanged: boolean; createdAt: string; webhook?: WebhookSync | null }
@@ -25,18 +26,40 @@ interface CallLog {
   id: string; workspaceId: string; appVersion: string; extensionId: string; surface: string; recordId?: string | null;
   outcome: string; httpStatus?: number | null; durationMs: number; responseBytes: number; errorDetail?: string | null; createdAt: string;
 }
-const OUTCOMES = ["ok", "cached", "timeout", "http_error", "invalid_response", "too_large", "circuit_open", "ticket_failed", "network_error"];
+const OUTCOMES = ["ok", "cached", "timeout", "http_error", "invalid_response", "too_large", "circuit_open", "ticket_failed", "network_error",
+  "invalid_output", "script_error", "statements_exceeded", "memory_exceeded", "recursion_exceeded"];
 interface VersionList { clientId: string; appKey?: string | null; latestVersion?: string | null; versions: VersionSummary[] }
 
 /** Reads `nextx.app.json` (or the given file). Invalid JSON is a usage error, not a server round-trip. */
 export function readManifest(file?: string): { path: string; manifest: Record<string, unknown> } {
   const path = resolve(file ?? MANIFEST);
   if (!existsSync(path)) throw new CliError(tr(`Không thấy ${path}.`, `${path} not found.`), Exit.usage, `${brand().bin} app init`);
+  let manifest: Record<string, unknown>;
   try {
-    return { path, manifest: JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> };
+    manifest = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   } catch (e) {
     throw new CliError(tr(`${path} không phải JSON hợp lệ: ${(e as Error).message}`, `${path} is not valid JSON: ${(e as Error).message}`), Exit.usage);
   }
+  return { path, manifest: embedFunctionSources(manifest, dirname(path)) };
+}
+
+/**
+ * App functions (sandboxed JS run inside the core): each `functions[].file` is read relative to the manifest and sent as `source`,
+ * so the code travels with the immutable version. An inline `source` is kept as is.
+ */
+export function embedFunctionSources(manifest: Record<string, unknown>, baseDir: string): Record<string, unknown> {
+  const fns = manifest["functions"];
+  if (!Array.isArray(fns)) return manifest;
+  const out = fns.map((f, i) => {
+    if (!f || typeof f !== "object") return f;
+    const fn = f as Record<string, unknown>;
+    if (typeof fn["source"] === "string" || typeof fn["file"] !== "string") return fn;
+    const file = resolve(baseDir, fn["file"] as string);
+    if (!existsSync(file))
+      throw new CliError(tr(`functions[${i}].file: không thấy ${file}.`, `functions[${i}].file: ${file} not found.`), Exit.usage);
+    return { ...fn, source: readFileSync(file, "utf8") };
+  });
+  return { ...manifest, functions: out };
 }
 
 /** client_id: --client, then $NEXTX_APP_CLIENT_ID, then `.nextx-app` written by `app link`. */
@@ -318,6 +341,35 @@ export function registerAppCheckCommands(app: Command): void {
       const r = await get<Checklist>(`/apps/developer/apps/${encodeURIComponent(clientId)}/checklist`, { verbatim: true });
       emit(r, () => info(formatChecklist(r)));
       if (!r.passed) process.exitCode = 1;
+    });
+
+  const fn = app.command("function").alias("functions")
+    .description(tr("hàm của app chạy trong hộp cát của lõi (chia lead, điều chỉnh giá, chấm điểm)",
+      "app functions run in the core's sandbox (lead assignment, price adjustment, lead scoring)"));
+
+  fn.command("test <key>")
+    .description(tr("chạy một hàm trong bản khai bằng đúng bộ chạy + giới hạn của máy chủ (không lưu gì)",
+      "run one function of the manifest with the server's exact runtime and limits (nothing is saved)"))
+    .option("--input <file>", tr("tệp JSON đầu vào", "input JSON file"))
+    .option("-d, --data <json>", tr("đầu vào JSON trực tiếp", "inline input JSON"))
+    .option("--manifest <file>", tr("bản khai (mặc định nextx.app.json)", "manifest (default nextx.app.json)"))
+    .action(async (key: string, o: { input?: string; data?: string; manifest?: string }) => {
+      const { manifest } = readManifest(o.manifest);
+      const raw = o.data ?? (o.input ? readFileSync(resolve(o.input), "utf8") : undefined);
+      if (raw === undefined)
+        throw new CliError(tr("Thiếu đầu vào.", "No input."), Exit.usage, `${brand().bin} app function test ${key} --input samples/input.json`);
+      let input: unknown;
+      try { input = JSON.parse(raw); } catch (e) {
+        throw new CliError(tr(`Đầu vào không phải JSON: ${(e as Error).message}`, `Input is not JSON: ${(e as Error).message}`), Exit.usage);
+      }
+      const r = await request<FunctionTest>("POST", "/apps/developer/functions/test",
+        { body: { manifest, function: key, input }, verbatim: true }).then((x) => x.data);
+      emit(r, () => {
+        const head = `${key} · ${r.durationMs.toFixed(2)} ms`;
+        if (r.ok) { ok(head); json(r.output); }
+        else { warn(`${head} · ${r.error}`); if (r.errorDetail) info(c.dim(r.errorDetail)); if (r.output !== undefined && r.output !== null) json(r.output); }
+      });
+      if (!r.ok) process.exitCode = 1;
     });
 
   app.command("preview <extension_id>")
