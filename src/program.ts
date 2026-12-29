@@ -11,6 +11,7 @@ import { registerAi, runRoot } from "./commands/ai.js";
 import { registerModel } from "./commands/model.js";
 import { registerTools } from "./commands/tools.js";
 import { registerApi } from "./commands/api.js";
+import { registerData } from "./commands/data.js";
 import { registerKeys } from "./commands/keys.js";
 import { registerWebhooks } from "./commands/webhooks.js";
 import { registerApp } from "./commands/app.js";
@@ -79,6 +80,7 @@ export function buildProgram(): Command {
   registerModel(program);
   registerTools(program);
   registerApi(program);
+  registerData(program);
   registerKeys(program);
   registerWebhooks(program);
   registerApp(program);

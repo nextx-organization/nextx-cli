@@ -4,6 +4,7 @@ import { context } from "../core/context.js";
 import { tr } from "../core/i18n.js";
 import { c, info, json, ok } from "../core/output.js";
 import { get } from "../core/http.js";
+import { registerDocsSearch } from "./spec.js";
 
 const TOPICS: Record<string, string> = {
   cli: "/docs/cli",
@@ -36,7 +37,7 @@ export function registerDocs(program: Command): void {
       ok(tr(`Đã lưu ${o.out} · ${paths} đường`, `Saved ${o.out} · ${paths} paths`));
     });
 
-  program
+  const docs = program
     .command("docs [topic]")
     .description(tr(`mở tài liệu (${Object.keys(TOPICS).join(", ")})`, `open the docs (${Object.keys(TOPICS).join(", ")})`))
     .action(async (topic?: string) => {
@@ -45,6 +46,7 @@ export function registerDocs(program: Command): void {
       const open = (await import("open")).default;
       await open(url).catch(() => undefined);
     });
+  registerDocsSearch(docs);
 
   program
     .command("changelog")

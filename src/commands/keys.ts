@@ -2,9 +2,10 @@ import type { Command } from "commander";
 import { brand } from "../core/brand.js";
 import { CliError, Exit } from "../core/errors.js";
 import { tr } from "../core/i18n.js";
-import { c, emit, info, ok, table, warn } from "../core/output.js";
-import { get, post, del } from "../core/http.js";
+import { c, emit, info, isJson, json, ok, table, warn } from "../core/output.js";
+import { get, patch, post, del } from "../core/http.js";
 import { confirm, hasTty } from "../core/prompt.js";
+import { findEndpoint, loadSpec } from "../core/spec.js";
 import { requirePerson } from "../auth/session.js";
 
 interface ApiKey {
@@ -18,6 +19,25 @@ interface ApiKey {
   createdAt: string;
   scopes: string[];
   source?: string;
+  allowedBranchIds?: string[] | null;
+  allowedCallAgentUserIds?: string[] | null;
+  maskPersonalData?: boolean;
+}
+
+interface KeyCall { at: string; method: string; path: string; status: number | string; ms?: number; flag?: string | null }
+
+/** What will break or is too wide on one key, judged from its settings and its latest calls. */
+export function keyProblems(k: ApiKey, calls: KeyCall[], scopeOf: (method: string, path: string) => string | undefined, now = Date.now()): { blocking: string[]; unused: string[] } {
+  const blocking: string[] = [];
+  if (k.revokedAt || !k.isActive) blocking.push(tr("khoá đã tắt", "the key is off"));
+  if (!k.scopes.length) blocking.push(tr("chưa khai scope: bị từ chối từ 31/12/2026", "no scopes set: refused from 2026-12-31"));
+  const days = k.expiresAt ? Math.floor((Date.parse(k.expiresAt) - now) / 86400e3) : undefined;
+  if (days !== undefined && days < 30) blocking.push(days < 0 ? tr("đã hết hạn", "expired") : tr(`còn ${days} ngày là hết hạn`, `expires in ${days} days`));
+  const used = new Set<string>();
+  for (const x of calls) for (const s of scopeOf(x.method, x.path)?.split("|") ?? []) used.add(s);
+  const denied = [...new Set(calls.filter((x) => String(x.status) === "403").map((x) => `${x.method} ${x.path.replace(/\/[0-9a-f-]{20,}|\/\d{6,}/gi, "/…")}`))];
+  for (const d of denied) blocking.push(tr(`bị từ chối: ${d}`, `refused: ${d}`));
+  return { blocking, unused: calls.length ? k.scopes.filter((s) => !used.has(s)) : [] };
 }
 
 /** 90d, 12h, 2w → ISO date from now. */
@@ -33,6 +53,29 @@ async function findKey(id: string): Promise<ApiKey> {
   const k = (await get<ApiKey[]>("/iam/api-keys")).find((x) => x.id === id || x.id.startsWith(id) || x.keyPrefix === id || x.name === id);
   if (!k) throw new CliError(tr("Không thấy khoá này.", "Key not found."), Exit.notFound);
   return k;
+}
+
+/** Which of the wanted scopes still need their own confirmation; an older server sends no mark, so nothing is asked. */
+export function unconfirmed(wanted: string[], permissions: { code: string; apiKeySensitive?: boolean | null }[], given: string[]): { sensitive: string[]; missing: string[] } {
+  const marked = new Set(permissions.filter((p) => p.apiKeySensitive).map((p) => p.code.toLowerCase()));
+  const said = new Set(given.map((x) => x.toLowerCase()));
+  const sensitive = wanted.filter((x) => marked.has(x.toLowerCase()));
+  return { sensitive, missing: sensitive.filter((x) => !said.has(x.toLowerCase())) };
+}
+
+const codes = (s?: string): string[] => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+
+/** Asks about each sensitive permission on its own; without a terminal every code must be named in --confirm-sensitive. */
+async function confirmSensitive(wanted: string[], expiresAt: string, given?: string): Promise<string[] | undefined> {
+  // Someone without the right to read the catalogue still gets the server's own answer.
+  const catalog = await get<{ code: string; apiKeySensitive?: boolean | null }[]>("/iam/permissions").catch(() => []);
+  const { sensitive, missing } = unconfirmed(wanted, Array.isArray(catalog) ? catalog : [], codes(given));
+  if (!sensitive.length) return codes(given).length ? codes(given) : undefined;
+  if (Date.parse(expiresAt) > Date.now() + 180.5 * 86400e3) throw new CliError(tr("Khoá có quyền nhạy cảm chỉ được đặt hạn tối đa 180 ngày.", "A key with sensitive permissions can last at most 180 days."), Exit.usage, "--expires 180d");
+  if (missing.length && !hasTty()) throw new CliError(tr(`Quyền nhạy cảm cần xác nhận riêng: ${missing.join(", ")}`, `Sensitive permissions need their own confirmation: ${missing.join(", ")}`), Exit.usage, `--confirm-sensitive ${sensitive.join(",")}`);
+  for (const code of missing)
+    if (!(await confirm(tr(`Quyền nhạy cảm ${code}: cho khoá này dùng?`, `Sensitive permission ${code}: allow it for this key?`)))) throw new CliError(tr("Đã huỷ, chưa tạo khoá.", "Cancelled; no key was created."), Exit.interrupted);
+  return sensitive;
 }
 
 const scopeExample = () => brand().examples.scopes;
@@ -57,11 +100,14 @@ export function registerKeys(program: Command): void {
     .requiredOption("--scopes <codes>", tr(`mã quyền, phẩy ngăn cách, vd ${scopeExample()}`, `permission codes, comma separated, e.g. ${scopeExample()}`))
     .option("--expires <dur>", tr("thời hạn: 30d, 6m, 1y", "lifetime: 30d, 6m, 1y"), "90d")
     .option("--description <text>")
-    .action(async (o: { name: string; scopes: string; expires: string; description?: string }) => {
+    .option("--confirm-sensitive <codes>", tr("xác nhận từng quyền nhạy cảm (xoá, duyệt, lương, hoàn tiền…), phẩy ngăn cách", "confirm each sensitive permission (delete, approve, payroll, refund…), comma separated"))
+    .action(async (o: { name: string; scopes: string; expires: string; description?: string; confirmSensitive?: string }) => {
+      const scopes = codes(o.scopes), expiresAt = parseDuration(o.expires);
       const r = await post<Record<string, unknown>>("/iam/api-keys", {
         name: o.name,
-        scopes: o.scopes.split(",").map((s) => s.trim()).filter(Boolean),
-        expiresAt: parseDuration(o.expires),
+        scopes,
+        expiresAt,
+        confirmedSensitiveScopes: await confirmSensitive(scopes, expiresAt, o.confirmSensitive),
         description: o.description,
         source: "integration",
       });
@@ -103,4 +149,74 @@ export function registerKeys(program: Command): void {
     const calls = await get<{ at?: string; method?: string; path?: string; status?: string | number; durationMs?: number }[]>(`/iam/api-keys/${k.id}/calls`);
     emit(calls, () => info(table([tr("Lúc", "At"), "", tr("Đường", "Path"), tr("Kết quả", "Status"), "ms"], calls.map((x) => [(x.at ?? "").slice(0, 19).replace("T", " "), x.method ?? "", x.path ?? "", String(x.status ?? ""), x.durationMs ?? ""]))));
   });
+
+  keys.command("check [id]").description(tr("khoá sắp hết hạn, sắp bị chặn, thiếu scope hoặc thừa scope", "keys about to expire or be refused, missing or unused scopes")).action(async (id?: string) => {
+    const list = id ? [await findKey(id)] : (await get<ApiKey[]>("/iam/api-keys")).filter((k) => !k.revokedAt);
+    const spec = await loadSpec();
+    const scopeOf = (m: string, p: string) => findEndpoint(spec, m, p)?.op["x-scope"];
+    const report: ({ id: string; name: string } & ReturnType<typeof keyProblems>)[] = [];
+    for (const k of list) report.push({ id: k.id, name: k.name, ...keyProblems(k, await get<KeyCall[]>(`/iam/api-keys/${k.id}/calls`), scopeOf) });
+    emit(report, () => {
+      for (const r of report) {
+        info(`${r.blocking.length ? c.red("✗") : c.green("✓")} ${c.bold(r.name)} ${c.dim(r.id.slice(0, 8))}`);
+        r.blocking.forEach((x) => info(`    ${x}`));
+        if (r.unused.length) info(c.dim(`    ${tr("scope không thấy dùng trong các lượt gọi gần nhất", "scopes not used by the latest calls")}: ${r.unused.join(", ")}`));
+      }
+    });
+    if (report.some((r) => r.blocking.length)) process.exitCode = Exit.general;
+  });
+
+  keys.command("rotate <id>").description(tr("đổi khoá: tạo khoá mới cùng quyền, khoá cũ còn chạy thêm một thời gian", "replace a key: a new one with the same access, the old one keeps working for a while"))
+    .option("--grace <dur>", tr("khoá cũ còn chạy bao lâu: 12h, 7d", "how long the old key keeps working: 12h, 7d"), "24h")
+    .option("--expires <dur>", tr("thời hạn khoá mới", "lifetime of the new key"), "90d")
+    .option("--confirm-sensitive <codes>", tr("xác nhận từng quyền nhạy cảm, phẩy ngăn cách", "confirm each sensitive permission, comma separated"))
+    .action(async (id: string, o: { grace: string; expires: string; confirmSensitive?: string }) => {
+      const k = await findKey(id);
+      if (!k.scopes.length) throw new CliError(tr("Khoá này chưa khai scope nên không chép quyền được. Tạo khoá mới bằng keys create --scopes.", "This key has no scopes to copy. Create a new one with keys create --scopes."), Exit.usage);
+      if (k.revokedAt || !k.isActive) throw new CliError(tr("Khoá này đã tắt.", "This key is off."), Exit.usage);
+      const oldEnds = parseDuration(o.grace);
+      if (hasTty() && !(await confirm(tr(`Tạo khoá thay "${k.name}"? Khoá cũ dừng sau ${o.grace}.`, `Replace "${k.name}"? The old key stops after ${o.grace}.`)))) return;
+      const expiresAt = parseDuration(o.expires);
+      const confirmedSensitiveScopes = await confirmSensitive(k.scopes, expiresAt, o.confirmSensitive);
+      // Every limit of the old key is copied: a rotated key must never reach more than the one it replaces.
+      const r = await post<Record<string, unknown>>("/iam/api-keys", {
+        name: k.name, scopes: k.scopes, expiresAt, confirmedSensitiveScopes, description: k.description, source: k.source,
+        allowedBranchIds: k.allowedBranchIds, allowedCallAgentUserIds: k.allowedCallAgentUserIds, maskPersonalData: k.maskPersonalData ?? false,
+      });
+      const raw = String(r.rawKey ?? r.key ?? r.apiKey ?? "");
+      const show = () => emit(r, () => { info(`\n  ${c.bold(raw)}\n`); warn(tr("Chỉ hiện một lần. Lưu ngay.", "Shown only once. Store it now.")); });
+      try {
+        // Never extend a key that would have ended sooner.
+        if (!k.expiresAt || Date.parse(k.expiresAt) > Date.parse(oldEnds)) await patch(`/iam/api-keys/${k.id}`, { expiresAt: oldEnds });
+      } catch (e) {
+        show();
+        throw new CliError(tr(`Đã tạo khoá mới nhưng chưa đặt được hạn cho khoá cũ: ${(e as Error).message}`, `The new key exists but the old one could not be limited: ${(e as Error).message}`), Exit.general, `keys revoke ${k.id.slice(0, 8)}`);
+      }
+      show();
+      ok(tr(`Khoá cũ ${k.keyPrefix} dừng lúc ${oldEnds.slice(0, 16).replace("T", " ")} UTC`, `Old key ${k.keyPrefix} stops at ${oldEnds.slice(0, 16).replace("T", " ")} UTC`));
+    });
+
+  const logs = program.command("logs").description(tr("nhật ký lượt gọi API", "API call logs"));
+  logs.hook("preAction", async () => void (await requirePerson()));
+  logs.command("tail <key>").description(tr("xem trực tiếp lượt gọi của một khoá, Ctrl+C để dừng", "follow the calls of one key, Ctrl+C to stop"))
+    .option("--status <s>", tr("lọc: 200, 4xx, 5xx", "filter: 200, 4xx, 5xx"))
+    .option("--once", tr("in các lượt đang có rồi thoát", "print what is there and exit"))
+    .action(async (id: string, o: { status?: string; once?: boolean }) => {
+      const k = await findKey(id);
+      const seen = new Set<string>();
+      const want = new RegExp(`^${(o.status ?? "...").toLowerCase().replace(/x/g, ".")}$`);
+      for (;;) {
+        const calls = (await get<(KeyCall & { traceId?: string })[]>(`/iam/api-keys/${k.id}/calls`)).filter((x) => want.test(String(x.status)));
+        for (const x of [...calls].reverse()) {
+          const key = x.traceId ?? `${x.at}${x.path}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const s = String(x.status);
+          if (isJson()) json(x);
+          else info(`${c.dim(x.at.slice(11, 19))} ${s.startsWith("2") ? c.green(s) : c.red(s)} ${x.method.padEnd(6)} ${x.path} ${c.dim(`${x.ms ?? ""}ms ${x.traceId ?? ""}`)}`);
+        }
+        if (o.once) return;
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    });
 }

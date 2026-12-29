@@ -8,6 +8,7 @@ import { c, info, json } from "../core/output.js";
 import { apiPath, request } from "../core/http.js";
 import { confirm, hasTty } from "../core/prompt.js";
 import { parseArgs } from "./tools.js";
+import { registerSpec } from "./spec.js";
 
 /** `.items[0].name` style selection, enough for scripting without a jq dependency. */
 export function select(value: unknown, path: string): unknown {
@@ -31,7 +32,7 @@ interface Paged {
 }
 
 export function registerApi(program: Command): void {
-  program
+  const api = program
     .command("api <method> <path>")
     .description(tr(`gọi thẳng API (vd: api ${brand().apiExample})`, `call the API directly (e.g. api ${brand().apiExample})`))
     .option("-f, --raw-field <key=value>", tr("tham số dạng chuỗi: query với GET/DELETE, thân JSON với POST/PUT/PATCH (lặp được)", "string parameter: query for GET/DELETE, JSON body for POST/PUT/PATCH (repeatable)"), (v: string, p: string[] = []) => [...p, v])
@@ -86,4 +87,5 @@ export function registerApi(program: Command): void {
       if (typeof shown === "string") info(shown);
       else if (shown !== undefined) json(shown);
     });
+  registerSpec(api, program);
 }

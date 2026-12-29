@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0
+
+- `api ls`, `api describe`, `api sample`, `api check`: look up any open endpoint, its required fields and scope, print a sample body, and check a body on your machine before sending.
+- `api diff <old> [new]`: compares two OpenAPI files and lists what would break your code. Exits with code 1 when something breaks, so it can run in your CI.
+- Short commands for every module: `crm contacts list --page-size 20`, `crm contacts get <id>`, `sales open orders create --input order.json`. The body is checked first; writes ask for confirmation in a terminal.
+- `export <list> -o file.csv` saves a whole list and continues where it stopped; `import <list> file.csv --dry-run` checks every row, then sends each one once and writes the failed rows to `<file>.errors.csv`.
+- `keys check` lists keys about to expire, keys without scopes, refused calls and unused scopes. `keys rotate <id> --grace 7d` creates a key with the same access and lets the old one end later.
+- `logs tail <key>` follows the calls of one key. `webhooks replay --from <time>` sends the failed deliveries of a period again. `docs search <words>` searches endpoints and guides.
+- A mistyped short command such as `gym memberz list` now stops with an error and the list of commands. It is no longer sent to the assistant as a question.
+- `keys create` and `keys rotate` ask about each sensitive permission (delete, approve, payroll, refund…) on its own. In scripts, name them with `--confirm-sensitive`. Such keys last at most 180 days.
+
 ## 0.5.0
 
 - New `app dev`: run your app on your own machine while testing it in your test company. Opens a Cloudflare quick tunnel to `--port` (needs `cloudflared`), or uses `--url <https_url>` you already have, then starts a dev session: cards, buttons and automation actions of the app in your test company call that URL (paths from `nextx.app.json` are kept) instead of the deployed one. The session renews itself every 5 minutes, expires after 15 minutes without renewal, and closes on Ctrl+C. Only works in a developer test company — real companies are never affected.

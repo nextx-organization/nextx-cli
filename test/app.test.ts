@@ -115,3 +115,16 @@ test("readManifest embeds functions[].file as source; inline source and missing 
   writeFileSync(f, JSON.stringify({ app: "x", version: "1.0.0", functions: [{ key: "a", target: "crm.lead.score", file: "missing.js" }] }));
   assert.throws(() => readManifest(f), /missing\.js/);
 });
+
+test("app init --template: mỗi mẫu tạo bản khai đúng schema + server dùng đúng chỗ cắm", async () => {
+  const { templateManifest, templateServer, templatesFor } = await import("../src/commands/app.js");
+  assert.deepEqual(templatesFor("nextx"), ["card", "page", "composer"]);
+  const page = templateManifest("page", "hello-page", "Hello") as Record<string, any>;
+  assert.equal(page.embed.bridge, 2);
+  assert.deepEqual(page.extensions.map((e: any) => e.surface), ["nav.crm", "crm.contact.more"]);
+  const composer = templateManifest("composer", "qr-link", "QR") as Record<string, any>;
+  assert.equal(composer.extensions[0].surface, "chat.composer");
+  assert.match(templateServer("page"), /NextX\.createApp\(\)/);
+  assert.match(templateServer("page"), /getSessionToken|app\.fetch/);
+  assert.match(templateServer("composer"), /insertText/);
+});

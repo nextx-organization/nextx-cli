@@ -214,6 +214,45 @@ export function registerWebhooks(program: Command): void {
       ]))));
     });
 
+  wh.command("replay").description(tr("gửi lại mọi lượt giao lỗi trong một khoảng thời gian", "send every failed delivery of a period again"))
+    .requiredOption("--from <time>", tr("vd: 2026-12-29T08:00+07:00", "e.g. 2026-12-29T08:00+07:00"))
+    .option("--to <time>", tr("bỏ trống = tới bây giờ", "empty = until now"))
+    .option("--endpoint <id>").option("--event <name>")
+    .option("--dry-run", tr("chỉ đếm, không gửi", "count only, send nothing"))
+    .option("-y, --yes", tr("không hỏi lại", "do not ask"))
+    .action(async (o: { from: string; to?: string; endpoint?: string; event?: string; dryRun?: boolean; yes?: boolean }) => {
+      const from = Date.parse(o.from), to = o.to ? Date.parse(o.to) : Date.now();
+      if (Number.isNaN(from) || Number.isNaN(to) || from >= to) throw new CliError(tr("Khoảng thời gian không hợp lệ.", "Invalid period."), Exit.usage);
+      const found = new Map<string, Delivery>();
+      const inRange = (d: Delivery) => { const t = Date.parse(d.createdAt); return t >= from && t <= to && (!o.event || d.eventType === o.event); };
+      if (farm()) (await listDeliveries({ endpoint: o.endpoint, status: "failed", limit: 100 })).filter(inRange).forEach((d) => found.set(d.id, d));
+      else {
+        const endpointId = o.endpoint ? (await findEndpoint(o.endpoint)).id : undefined;
+        // The whole list is read first: a delivery that succeeds leaves the "failed" list and would shift the pages.
+        for (let page = 1; ; page++) {
+          const r = await get<{ items: Delivery[] } | Delivery[]>("/webhook/deliveries", { query: { status: "failed", endpointId, from: new Date(from).toISOString(), to: new Date(to).toISOString(), page, pageSize: 100 } });
+          const items = Array.isArray(r) ? r : r.items;
+          const before = found.size;
+          items.filter(inRange).forEach((d) => found.set(d.id, d));
+          if (items.length < 100 || found.size === before) break;
+        }
+      }
+      if (o.dryRun || !found.size) return emit({ failed: found.size, sent: 0 }, () => info(tr(`${found.size} lượt giao lỗi trong khoảng này.`, `${found.size} failed deliveries in this period.`)));
+      if (!o.yes) {
+        if (!hasTty()) throw new CliError(tr("Thêm --yes khi chạy không có người bấm xác nhận.", "Add --yes when nobody can confirm."), Exit.usage);
+        if (!(await confirm(tr(`Gửi lại ${found.size} lượt giao?`, `Send ${found.size} deliveries again?`)))) return;
+      }
+      const errors: { id: string; error: string }[] = [];
+      for (const d of [...found.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+        try { await post(`/webhook/deliveries/${d.id}/retry`, {}); } catch (e) { errors.push({ id: d.id, error: (e as Error).message }); }
+      }
+      emit({ failed: found.size, sent: found.size - errors.length, errors }, () => {
+        ok(tr(`Đã yêu cầu gửi lại ${found.size - errors.length}/${found.size} lượt.`, `Asked for ${found.size - errors.length}/${found.size} deliveries again.`));
+        errors.slice(0, 10).forEach((x) => warn(`${x.id.slice(0, 8)}: ${x.error}`));
+      });
+      if (errors.length) process.exitCode = Exit.general;
+    });
+
   wh.command("retry <deliveryId>").description(tr("gửi lại một lượt giao", "retry a delivery")).action(async (id: string) => {
     const full = id.length >= 32 ? id : (await listDeliveries({ limit: 100 })).find((d) => d.id.startsWith(id))?.id;
     if (!full) throw new CliError(tr("Không thấy lượt giao này.", "Delivery not found."), Exit.notFound);

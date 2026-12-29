@@ -8,11 +8,38 @@ import { tr } from "../core/i18n.js";
 import { c, emit, info, json, ok, table, warn } from "../core/output.js";
 import { get, request } from "../core/http.js";
 
-// `<bin> app` — build apps that plug into the product: manifest `nextx.app.json`, immutable versions.
+// `<bin> app` — build apps that plug into the product: manifest `<platform>.app.json`, immutable versions.
 // The app's code runs on the developer's own server; the platform only stores the manifest and calls the app.
 
-export const MANIFEST = "nextx.app.json";
-const LINK = ".nextx-app";
+/** What differs per platform backend: file names, ticket verification and the starter sample. */
+interface AppPlatform {
+  manifest: string;
+  link: string;
+  issuer: string;
+  jwksUrl: string;
+  scopes: string[];
+  surface: string;
+  fetchPath: string;
+  recordExpr: string;
+  claimsNote: string;
+}
+
+export function appPlatform(): AppPlatform {
+  return {
+    manifest: "nextx.app.json",
+    link: ".nextx-app",
+    issuer: brand().env.prod.api,
+    jwksUrl: `${brand().env.prod.api}/.well-known/nextx-app-jwks.json`,
+    scopes: ["crm.contacts.view", "app_data.write"],
+    surface: "crm.contact.sidebar",
+    fetchPath: "/nextx/cards/contact",
+    recordExpr: "payload.record?.id",
+    claimsNote: "payload.ws = company, payload.record = { type, id } being viewed, payload.scopes = what the company granted.",
+  };
+}
+
+/** Manifest file name of the current platform. */
+export const manifestFile = (): string => appPlatform().manifest;
 /** Schema is served by each brand's own developer portal (never another brand's portal). */
 const schemaUrl = () => `${brand().env.prod.docs}/schema/app/v1.json`;
 
@@ -30,9 +57,9 @@ const OUTCOMES = ["ok", "cached", "timeout", "http_error", "invalid_response", "
   "invalid_output", "script_error", "statements_exceeded", "memory_exceeded", "recursion_exceeded"];
 interface VersionList { clientId: string; appKey?: string | null; latestVersion?: string | null; versions: VersionSummary[] }
 
-/** Reads `nextx.app.json` (or the given file). Invalid JSON is a usage error, not a server round-trip. */
+/** Reads the platform manifest file (or the given file). Invalid JSON is a usage error, not a server round-trip. */
 export function readManifest(file?: string): { path: string; manifest: Record<string, unknown> } {
-  const path = resolve(file ?? MANIFEST);
+  const path = resolve(file ?? manifestFile());
   if (!existsSync(path)) throw new CliError(tr(`Không thấy ${path}.`, `${path} not found.`), Exit.usage, `${brand().bin} app init`);
   let manifest: Record<string, unknown>;
   try {
@@ -62,10 +89,10 @@ export function embedFunctionSources(manifest: Record<string, unknown>, baseDir:
   return { ...manifest, functions: out };
 }
 
-/** client_id: --client, then $NEXTX_APP_CLIENT_ID, then `.nextx-app` written by `app link`. */
+/** client_id: --client, then $<PREFIX>_APP_CLIENT_ID, then the link file written by `app link`. */
 export function resolveClient(explicit?: string, dir = process.cwd()): string {
   const fromEnv = process.env[`${brand().envPrefix}_APP_CLIENT_ID`];
-  const linkFile = join(dir, LINK);
+  const linkFile = join(dir, appPlatform().link);
   const fromLink = existsSync(linkFile) ? readFileSync(linkFile, "utf8").trim() : undefined;
   const id = explicit ?? fromEnv ?? fromLink;
   if (!id) throw new CliError(tr("Chưa biết app nào (client_id).", "Which app? (client_id) is not set."), Exit.usage,
@@ -86,13 +113,13 @@ export function starterManifest(appKey: string, name: string): Record<string, un
     type: "private",
     pricing: { model: "free" },
     name: { vi: name, en: name },
-    auth: { scopes: ["crm.contacts.view", "app_data.write"] },
+    auth: { scopes: appPlatform().scopes },
     extensions: [
       {
         type: "card",
-        surface: "crm.contact.sidebar",
+        surface: appPlatform().surface,
         title: { vi: name, en: name },
-        fetch: "https://your-server.example.com/nextx/cards/contact",
+        fetch: `https://your-server.example.com${appPlatform().fetchPath}`,
         mobile: true,
       },
     ],
@@ -107,19 +134,19 @@ import { createServer } from "node:http";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 
 const CLIENT_ID = process.env.${brand().envPrefix}_APP_CLIENT_ID;           // your OAuth client_id
-const ISSUER = process.env.${brand().envPrefix}_ISSUER ?? "${brand().env.prod.api}";
-const JWKS = createRemoteJWKSet(new URL(\`\${ISSUER}/.well-known/nextx-app-jwks.json\`));
+const ISSUER = process.env.${brand().envPrefix}_ISSUER ?? "${appPlatform().issuer}";
+const JWKS = createRemoteJWKSet(new URL(process.env.${brand().envPrefix}_JWKS_URL ?? "${appPlatform().jwksUrl}"));
 
 createServer(async (req, res) => {
   try {
     const ticket = (req.headers.authorization ?? "").replace(/^Bearer /, "");
     const { payload } = await jwtVerify(ticket, JWKS, { issuer: ISSUER, audience: CLIENT_ID, algorithms: ["ES256"] });
-    // payload.ws = company, payload.record = { type, id } being viewed, payload.scopes = what the company granted.
+    // ${appPlatform().claimsNote}
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
       version: 1, ttl: 60,
       blocks: [
-        { type: "keyValue", items: [{ label: "Record", value: payload.record?.id ?? "-" }] },
+        { type: "keyValue", items: [{ label: "Record", value: ${appPlatform().recordExpr} ?? "-" }] },
         { type: "text", text: "Hello from your app 👋" },
       ],
     }));
@@ -129,30 +156,132 @@ createServer(async (req, res) => {
 }).listen(process.env.PORT ?? 8787);
 `;
 
-export function registerApp(program: Command): void {
-  if (brand().platform !== "nextx") return; // the apps platform lives on the shared backend of the default platform
+/** Starter templates for `app init --template`; a platform without App Bridge pages keeps the card starter only. */
+export const ALL_TEMPLATES = [
+  "card", "page", "composer",
+] as const;
+export type Template = (typeof ALL_TEMPLATES)[number];
+/** Vertical templates ship only in that vertical's CLI (template → brand). */
+const VERTICAL: Record<string, string> = {
+};
+export const templatesFor = (brandId: string): Template[] =>
+  ALL_TEMPLATES.filter((t) => !VERTICAL[t] || VERTICAL[t] === brandId);
 
+const HOST = "https://your-server.example.com";
+
+/** Manifest for a template — every template validates against the schema as is (only URLs/support to change). */
+export function templateManifest(t: Template, appKey: string, name: string): Record<string, unknown> {
+  const base = starterManifest(appKey, name);
+  const title = { vi: name, en: name };
+  switch (t) {
+    case "card":
+      return base;
+    case "page":
+      // A full page in the app menu + an action in the ⋯ menu of a contact, both opened with App Bridge 2.
+      return {
+        ...base,
+        auth: { scopes: ["crm.contacts.view"] },
+        extensions: [
+          { type: "page", surface: "nav.crm", title, url: `${HOST}/page`, mobile: true },
+          { type: "action", surface: "crm.contact.more", label: title, opens: { kind: "modal", url: `${HOST}/page`, size: "md" }, mobile: true },
+        ],
+        embed: { origins: [HOST], bridge: 2 },
+      };
+    case "composer":
+      // A button in the chat composer: the dialog inserts text into the message being written.
+      return {
+        ...base,
+        auth: { scopes: ["comm.conversations.view"] },
+        extensions: [
+          { type: "action", surface: "chat.composer", label: title, opens: { kind: "modal", url: `${HOST}/composer`, size: "md" }, mobile: true },
+        ],
+        embed: { origins: [HOST], bridge: 2 },
+      };
+  }
+}
+
+const verifyHeader = () => `import { createServer } from "node:http";
+import { createRemoteJWKSet, jwtVerify } from "jose";
+
+const CLIENT_ID = process.env.${brand().envPrefix}_APP_CLIENT_ID;           // your OAuth client_id
+const JWKS = createRemoteJWKSet(new URL(process.env.${brand().envPrefix}_JWKS_URL ?? "${appPlatform().jwksUrl}"));
+// Context ticket: ES256, 60 s, aud = your client_id. ${appPlatform().claimsNote}
+const verify = async (raw) => (await jwtVerify(String(raw ?? "").replace(/^Bearer /, ""), JWKS, { audience: CLIENT_ID, algorithms: ["ES256"] })).payload;
+const json = (res, code, body) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+`;
+
+/** Page served inside the product: loads App Bridge, asks for the session ticket, then calls your API with it. */
+const bridgePage = (body: string, script: string) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<script src="https://cdn.jsdelivr.net/npm/@nextxai/app-bridge@2/dist/app-bridge.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@nextxai/app-bridge@2/dist/app-ui.min.js"></script></head>
+<body class="nx-ui">${body}<script>
+NextX.createApp().then(async (app) => {
+  NextXUI.mountUi({ app });
+  const ctx = await app.context();
+${script}
+}).catch(() => { document.body.textContent = "Open this page from inside the product."; });
+</script></body></html>`;
+
+/** Server for a template (Node 20+, no framework; npm i jose). */
+export function templateServer(t: Template): string {
+  if (t === "card") return starterServer();
+  const head = `// ${brand().name} app — template "${t}". Run: node server.mjs\n` + verifyHeader();
+  const page = t === "page"
+    ? bridgePage(`<nx-card><h3 id="t">Loading…</h3><nx-stat id="s" label="Record" value="-"></nx-stat></nx-card>`,
+        `  document.getElementById("t").textContent = "Hello " + (ctx.user?.name ?? "");
+  document.getElementById("s").setAttribute("value", ctx.record?.id ?? "-");
+  // Your API: Authorization: Bearer <session ticket>, refreshed by the bridge.
+  const r = await app.fetch("/api/hello");
+  app.toast.show((await r.json()).message, { tone: "success" });`)
+    : bridgePage(`<nx-card><label>Message</label><input id="m" value="Payment link: https://pay.example.com/123"><button id="ins">Insert into composer</button></nx-card>`,
+        `  document.getElementById("ins").onclick = () => app.insertText(document.getElementById("m").value);`);
+  return head + `
+const PAGE = ${JSON.stringify(page)};
+
+createServer(async (req, res) => {
+  if (req.method === "GET" && (req.url ?? "").startsWith("/${t === "page" ? "page" : "composer"}")) {
+    // nx_bridge=2: the URL carries no token — the page gets one through App Bridge (getSessionToken).
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    return res.end(PAGE);
+  }
+  if (req.url === "/api/hello") {
+    try { const p = await verify(req.headers.authorization); return json(res, 200, { message: "Ticket OK for workspace " + p.ws }); }
+    catch { return json(res, 401, { error: "invalid_ticket" }); }
+  }
+  json(res, 404, { error: "not_found" });
+}).listen(process.env.PORT ?? 8787);
+`;
+}
+
+export function registerApp(program: Command): void {
   const app = program.command("app").alias("apps")
-    .description(tr(`viết app cắm vào ${brand().name}: bản khai, kiểm, deploy phiên bản`, `build apps that plug into ${brand().name}: manifest, validate, deploy versions`));
+    .description(tr(`viết app cắm vào ${brand().name}: manifest, kiểm, deploy phiên bản`, `build apps that plug into ${brand().name}: manifest, validate, deploy versions`));
 
   app.command("init [dir]")
-    .description(tr(`tạo ${MANIFEST} + server mẫu`, `create ${MANIFEST} + a starter server`))
+    .description(tr(`tạo ${manifestFile()} + server mẫu`, `create ${manifestFile()} + a starter server`))
     .option("--key <app_key>", tr("mã app (chữ thường, gạch nối)", "app key (lowercase, dashes)"))
     .option("--name <name>", tr("tên hiển thị", "display name"))
     .option("--force", tr("ghi đè nếu đã có", "overwrite existing files"))
-    .action((dir: string | undefined, o: { key?: string; name?: string; force?: boolean }) => {
+    .option("--template <name>", tr(`mẫu: ${templatesFor(brand().id).join(" · ")} (mặc định card)`, `template: ${templatesFor(brand().id).join(" · ")} (default card)`), "card")
+    .action((dir: string | undefined, o: { key?: string; name?: string; force?: boolean; template?: string }) => {
+      const t = (o.template ?? "card") as Template;
+      const allowed = templatesFor(brand().id);
+      if (!allowed.includes(t))
+        throw new CliError(tr(`Mẫu "${o.template}" không có. Chọn: ${allowed.join(", ")}.`, `Unknown template "${o.template}". Pick: ${allowed.join(", ")}.`), Exit.usage, "--template page");
+      if (t !== "card" && appPlatform().manifest !== "nextx.app.json")
+        throw new CliError(tr("Mẫu này chưa dùng được ở đây, hãy dùng mẫu card.", "This template is not available here; use the card template."), Exit.usage, "--template card");
       const root = resolve(dir ?? ".");
       const key = (o.key ?? root.split(/[\\/]/).pop() ?? "my-app").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
       if (!/^[a-z][a-z0-9-]{2,39}$/.test(key))
         throw new CliError(tr(`Mã app "${key}" không hợp lệ (3–40 ký tự, bắt đầu bằng chữ).`, `App key "${key}" is invalid (3–40 chars, starts with a letter).`), Exit.usage, "--key my-app");
-      const manifestPath = join(root, MANIFEST);
+      const manifestPath = join(root, manifestFile());
       if (existsSync(manifestPath) && !o.force)
         throw new CliError(tr(`${manifestPath} đã có.`, `${manifestPath} already exists.`), Exit.usage, "--force");
       mkdirSync(dirname(manifestPath), { recursive: true });
-      writeFileSync(manifestPath, JSON.stringify(starterManifest(key, o.name ?? key), null, 2) + "\n");
+      writeFileSync(manifestPath, JSON.stringify(templateManifest(t, key, o.name ?? key), null, 2) + "\n");
       const server = join(root, "server.mjs");
-      if (!existsSync(server) || o.force) writeFileSync(server, starterServer());
-      ok(tr(`Đã tạo ${MANIFEST} và server.mjs trong ${root}`, `Created ${MANIFEST} and server.mjs in ${root}`));
+      if (!existsSync(server) || o.force) writeFileSync(server, templateServer(t));
+      ok(tr(`Đã tạo ${manifestFile()} và server.mjs trong ${root}`, `Created ${manifestFile()} and server.mjs in ${root}`));
       info(c.dim(tr("Tiếp theo:", "Next:")));
       info(`  1. ${brand().bin} app link <client_id>   ${c.dim(tr("(app tạo ở developers portal)", "(app created on the developers portal)"))}`);
       info(`  2. ${tr("sửa", "edit")} fetch URL → ${brand().bin} app validate`);
@@ -160,14 +289,14 @@ export function registerApp(program: Command): void {
     });
 
   app.command("link <client_id>")
-    .description(tr("gắn thư mục này với một app (ghi .nextx-app)", "link this folder to an app (writes .nextx-app)"))
+    .description(tr(`gắn thư mục này với một app (ghi ${appPlatform().link})`, `link this folder to an app (writes ${appPlatform().link})`))
     .action((clientId: string) => {
-      writeFileSync(join(process.cwd(), LINK), clientId.trim() + "\n");
+      writeFileSync(join(process.cwd(), appPlatform().link), clientId.trim() + "\n");
       ok(tr(`Đã gắn với ${clientId}.`, `Linked to ${clientId}.`));
     });
 
   app.command("validate [file]")
-    .description(tr("kiểm bản khai (không lưu)", "check the manifest (nothing is saved)"))
+    .description(tr("kiểm manifest (không lưu)", "check the manifest (nothing is saved)"))
     .option("--client <client_id>")
     .action(async (file: string | undefined, o: { client?: string }) => {
       const { manifest } = readManifest(file);
@@ -183,7 +312,7 @@ export function registerApp(program: Command): void {
     });
 
   app.command("deploy [file]")
-    .description(tr("deploy một phiên bản BẤT BIẾN của bản khai", "deploy an IMMUTABLE version of the manifest"))
+    .description(tr("deploy một phiên bản BẤT BIẾN của manifest", "deploy an IMMUTABLE version of the manifest"))
     .option("--client <client_id>")
     .option("--notes <text>", tr("ghi chú phiên bản", "version notes"))
     .option("--dry-run", tr("chỉ kiểm, không lưu", "validate only, save nothing"))
@@ -219,10 +348,10 @@ export function registerApp(program: Command): void {
     });
 
   app.command("dev")
-    .description(tr("chạy app ở máy: mở đường hầm + dev session trong công ty thử", "run the app locally: tunnel + dev session in your test company"))
+    .description(tr("chạy app ở máy: mở Cloudflare Tunnel + dev session trong công ty thử", "run the app locally: tunnel + dev session in your test company"))
     .option("--client <client_id>")
     .option("--port <n>", tr("cổng app đang chạy ở máy", "local port your app listens on"), "3000")
-    .option("--url <https_url>", tr("URL công khai có sẵn (bỏ qua đường hầm)", "existing public https URL (skips the tunnel)"))
+    .option("--url <https_url>", tr("URL công khai có sẵn (bỏ qua Cloudflare Tunnel)", "existing public https URL (skips the tunnel)"))
     .action(async (o: { client?: string; port: string; url?: string }) => {
       const clientId = resolveClient(o.client);
       const port = Number.parseInt(o.port, 10);
@@ -238,8 +367,8 @@ export function registerApp(program: Command): void {
         throw e;
       }
       ok(tr(`Dev session đang mở: ${url}`, `Dev session is live: ${url}`));
-      info(tr(`  Thẻ, nút và hành động của app trong CÔNG TY THỬ đang đăng nhập gọi tới URL này (giữ nguyên đường dẫn trong ${MANIFEST}).`,
-        `  Cards, buttons and actions of the app in the TEST company you are signed in to now call this URL (paths from ${MANIFEST} are kept).`));
+      info(tr(`  Thẻ, nút và hành động của app trong CÔNG TY THỬ đang đăng nhập gọi tới URL này (giữ nguyên đường dẫn trong ${manifestFile()}).`,
+        `  Cards, buttons and actions of the app in the TEST company you are signed in to now call this URL (paths from ${manifestFile()} are kept).`));
       info(c.dim(tr("  Ctrl+C để đóng session. Công ty thật không bị ảnh hưởng.", "  Ctrl+C to close the session. Real companies are never affected.")));
       // The server expires a session after 15 minutes without a heartbeat.
       const beat = setInterval(() => { open().catch((e) => warn((e as Error).message)); }, 5 * 60 * 1000);
@@ -271,7 +400,7 @@ export function registerApp(program: Command): void {
     });
 
   app.command("show [version]")
-    .description(tr("xem bản khai của một phiên bản (mặc định: mới nhất)", "show the manifest of a version (default: latest)"))
+    .description(tr("xem manifest của một phiên bản (mặc định: mới nhất)", "show the manifest of a version (default: latest)"))
     .option("--client <client_id>")
     .action(async (version: string | undefined, o: { client?: string }) => {
       const clientId = resolveClient(o.client);
@@ -348,11 +477,11 @@ export function registerAppCheckCommands(app: Command): void {
       "app functions run in the core's sandbox (lead assignment, price adjustment, lead scoring)"));
 
   fn.command("test <key>")
-    .description(tr("chạy một hàm trong bản khai bằng đúng bộ chạy + giới hạn của máy chủ (không lưu gì)",
+    .description(tr("chạy một hàm trong manifest bằng đúng bộ chạy + giới hạn của máy chủ (không lưu gì)",
       "run one function of the manifest with the server's exact runtime and limits (nothing is saved)"))
     .option("--input <file>", tr("tệp JSON đầu vào", "input JSON file"))
     .option("-d, --data <json>", tr("đầu vào JSON trực tiếp", "inline input JSON"))
-    .option("--manifest <file>", tr("bản khai (mặc định nextx.app.json)", "manifest (default nextx.app.json)"))
+    .option("--manifest <file>", tr(`manifest (mặc định ${manifestFile()})`, `manifest (default ${manifestFile()})`))
     .action(async (key: string, o: { input?: string; data?: string; manifest?: string }) => {
       const { manifest } = readManifest(o.manifest);
       const raw = o.data ?? (o.input ? readFileSync(resolve(o.input), "utf8") : undefined);
@@ -417,7 +546,7 @@ function openTunnel(port: number, onChild: (p: ChildProcess) => void): Promise<s
   return new Promise((resolveUrl, reject) => {
     const child = spawn("cloudflared", ["tunnel", "--no-autoupdate", "--url", `http://localhost:${port}`], { stdio: ["ignore", "pipe", "pipe"] });
     onChild(child);
-    const timer = setTimeout(() => { child.kill(); reject(new CliError(tr("Đường hầm không lên sau 30 giây.", "The tunnel did not come up within 30 seconds."), Exit.network)); }, 30_000);
+    const timer = setTimeout(() => { child.kill(); reject(new CliError(tr("Cloudflare Tunnel không lên sau 30 giây.", "The tunnel did not come up within 30 seconds."), Exit.network)); }, 30_000);
     const scan = (buf: Buffer) => {
       const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(buf.toString());
       if (m) { clearTimeout(timer); resolveUrl(m[0]); }
@@ -427,7 +556,7 @@ function openTunnel(port: number, onChild: (p: ChildProcess) => void): Promise<s
     child.on("error", (e: NodeJS.ErrnoException) => {
       clearTimeout(timer);
       reject(e.code === "ENOENT"
-        ? new CliError(tr("Chưa cài cloudflared (dùng để mở đường hầm).", "cloudflared is not installed (used for the tunnel)."), Exit.usage,
+        ? new CliError(tr("Chưa cài cloudflared (dùng để mở Cloudflare Tunnel).", "cloudflared is not installed (used for the tunnel)."), Exit.usage,
           "macOS: brew install cloudflared · Windows: winget install Cloudflare.cloudflared · " + tr("hoặc dùng --url <https_url>", "or pass --url <https_url>"))
         : e);
     });
