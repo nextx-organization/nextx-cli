@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1
+
+- `export` no longer leaves an empty file behind when the first request is refused, so the corrected command can run right away.
+
 ## 0.7.0
 
 - `api ls`, `api describe`, `api sample`, `api check`: look up any open endpoint, its required fields and scope, print a sample body, and check a body on your machine before sending.

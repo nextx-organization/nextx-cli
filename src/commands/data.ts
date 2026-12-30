@@ -126,8 +126,9 @@ export function registerData(program: Command): void {
         warn(tr(`Nối tiếp từ dòng ${st.count + 1}`, `Continuing at record ${st.count + 1}`));
       } else {
         if (existsSync(o.out) && !partial && !o.restart) throw new CliError(tr(`${o.out} đã có. Đổi tên tệp hoặc thêm --restart để ghi đè.`, `${o.out} exists. Choose another name or use --restart to overwrite.`), Exit.usage);
-        writeFileSync(o.out, "");
       }
+      // The file is created (or emptied) only once the first page has arrived, so a refused call leaves nothing behind.
+      let started = partial && !o.restart;
       let last = "";
       for (;;) {
         const q: Record<string, string> = { ...query };
@@ -137,6 +138,7 @@ export function registerData(program: Command): void {
         const body = Array.isArray(data) ? {} : data;
         const items = (Array.isArray(data) ? data : ((body.items ?? body.records ?? body.data) as Record<string, unknown>[] | undefined));
         if (!Array.isArray(items)) throw new CliError(tr("API này không trả về danh sách.", "This endpoint does not return a list."), Exit.usage);
+        if (!started) { writeFileSync(o.out, ""); started = true; }
         // A server that ignores the page parameter would repeat the same page forever.
         const mark = JSON.stringify(items);
         if (items.length && mark === last) break;
